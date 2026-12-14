@@ -36,7 +36,14 @@ namespace {
 constexpr const char* kLogDir = "logs";
 
 
-// ODriveのエンコーダ情報取得コマンド
+// ==========================================
+// ODrive CANコマンドID
+// ==========================================
+
+// Heartbeat情報
+constexpr uint16_t kCmdHeartbeat = 0x001;
+
+// エンコーダ位置・速度情報
 constexpr uint16_t kCmdGetEncoderEstimates = 0x009;
 
 
@@ -54,7 +61,7 @@ struct EncoderSample {
 };
 
 
-// エンコーダ受信スレッド
+// エンコーダ・Heartbeat受信スレッド
 static std::thread encoder_thread;
 
 
@@ -68,6 +75,7 @@ static std::vector<EncoderSample> samples;
 
 int open_can_socket(const char* ifname) {
 
+    // CANソケットを生成する
     int s = socket(
         PF_CAN,
         SOCK_RAW,
@@ -84,7 +92,7 @@ int open_can_socket(const char* ifname) {
     }
 
 
-    // CANインターフェース情報の取得
+    // CANインターフェース情報を取得する
     ifreq ifr{};
 
     std::strncpy(
@@ -106,14 +114,14 @@ int open_can_socket(const char* ifname) {
     }
 
 
-    // CANソケットアドレスの設定
+    // CANソケットアドレスを設定する
     sockaddr_can addr{};
 
     addr.can_family = AF_CAN;
     addr.can_ifindex = ifr.ifr_ifindex;
 
 
-    // CANインターフェースへの接続
+    // CANインターフェースに接続する
     if (
         bind(
             s,
@@ -132,7 +140,7 @@ int open_can_socket(const char* ifname) {
     }
 
 
-    // ノンブロッキングモードの設定
+    // ノンブロッキングモードに設定する
     int flags = fcntl(s, F_GETFL, 0);
 
     if (
@@ -158,29 +166,43 @@ int open_can_socket(const char* ifname) {
 
 
 // ==========================================
-// エンコーダデータ受信処理
+// エンコーダおよびHeartbeatデータ受信処理
 //
-// 全システム状態においてデータを受信する。
-// ログへの保存はRUN状態の場合のみ行う。
+// 全システム状態において、
+// エンコーダとHeartbeatを受信する。
+//
+// エンコーダログへの保存は、
+// RUN状態の場合のみ行う。
 // ==========================================
 
 void encoder_loop() {
 
     // 起動時に過去のデータを無効化する
     invalidate_encoder_feedback();
+    invalidate_odrive_heartbeat();
 
 
     // CANソケットを初期化する
     const int sock = open_can_socket("can0");
 
     if (sock < 0) {
+
+        std::cerr
+            << "[ENC] CAN initialization failed."
+            << std::endl;
+
         return;
     }
 
 
-    // ログ保存用配列の初期化
+    // ログ保存用配列を初期化する
     samples.clear();
     samples.reserve(10000);
+
+
+    std::cout
+        << "[ENC] Encoder and Heartbeat receiver started."
+        << std::endl;
 
 
     // ==========================================
@@ -197,6 +219,11 @@ void encoder_loop() {
         // 1回の処理における最大受信数を制限する
         for (int count = 0; count < 256; ++count) {
 
+            // 終了フラグを確認する
+            if (g_thread_safe_store.Get<bool>("fin")) {
+                break;
+            }
+
 
             // CANフレームを受信する
             ssize_t n = read(
@@ -206,9 +233,13 @@ void encoder_loop() {
             );
 
 
+            // ======================================
             // CAN受信エラーの確認
+            // ======================================
+
             if (n < 0) {
 
+                // 受信データがない場合
                 if (
                     errno == EAGAIN ||
                     errno == EWOULDBLOCK
@@ -216,12 +247,21 @@ void encoder_loop() {
                     break;
                 }
 
+                // シグナルによる割り込みの場合
+                if (errno == EINTR) {
+                    continue;
+                }
+
+
                 std::cerr
                     << "[ENC] read(CAN) failed"
                     << std::endl;
 
+
                 // CAN受信異常時は全データを無効化する
                 invalidate_encoder_feedback();
+                invalidate_odrive_heartbeat();
+
 
                 close(sock);
 
@@ -237,10 +277,11 @@ void encoder_loop() {
             received_any = true;
 
 
-            // ==========================================
+            // ======================================
             // CANフレームの有効性確認
-            // ==========================================
+            // ======================================
 
+            // 標準CANデータフレームのみ処理する
             if (
                 n != sizeof(frame) ||
                 (
@@ -261,20 +302,9 @@ void encoder_loop() {
                 frame.can_id & 0x1F;
 
 
-            // エンコーダ情報以外は処理しない
-            if (
-                cmd != kCmdGetEncoderEstimates ||
-                frame.can_dlc != 8
-            ) {
-                continue;
-            }
-
-
             // CANノードIDを取得する
-            const uint8_t node_id =
-                static_cast<uint8_t>(
-                    (frame.can_id >> 5) & 0x3F
-                );
+            const int node_id =
+                (frame.can_id >> 5) & 0x3F;
 
 
             // 制御対象のCANノードIDを確認する
@@ -286,15 +316,105 @@ void encoder_loop() {
             }
 
 
-            // ==========================================
-            // エンコーダ位置・速度の復元
-            // ==========================================
+            // ======================================
+            // ODrive Heartbeatデータ受信処理
+            //
+            // CANコマンドID：0x001
+            //
+            // Byte 0～3 : Axis Error
+            // Byte 4    : Axis State
+            // Byte 5    : Procedure Result
+            // Byte 6    : Trajectory Done
+            // ======================================
 
+            if (cmd == kCmdHeartbeat) {
+
+                // Heartbeatデータ長の確認
+                if (frame.can_dlc < 7) {
+                    continue;
+                }
+
+
+                // Axis Errorを復元する
+                const uint32_t axis_error =
+
+                    static_cast<uint32_t>(
+                        frame.data[0]
+                    ) |
+
+                    (
+                        static_cast<uint32_t>(
+                            frame.data[1]
+                        ) << 8
+                    ) |
+
+                    (
+                        static_cast<uint32_t>(
+                            frame.data[2]
+                        ) << 16
+                    ) |
+
+                    (
+                        static_cast<uint32_t>(
+                            frame.data[3]
+                        ) << 24
+                    );
+
+
+                // 現在のODrive状態を取得する
+                const uint8_t axis_state =
+                    frame.data[4];
+
+
+                // キャリブレーションなどの処理結果
+                const uint8_t procedure_result =
+                    frame.data[5];
+
+
+                // 軌道完了フラグ
+                const uint8_t trajectory_done =
+                    frame.data[6];
+
+
+                // 最新Heartbeat情報を共有領域に保存する
+                update_odrive_heartbeat(
+
+                    node_id,
+                    axis_error,
+                    axis_state,
+                    procedure_result,
+                    trajectory_done
+                );
+
+
+                // 次のCANフレームを処理する
+                continue;
+            }
+
+
+            // ======================================
+            // エンコーダデータ受信処理
+            //
+            // CANコマンドID：0x009
+            //
+            // Byte 0～3 : Position [turn]
+            // Byte 4～7 : Velocity [turn/s]
+            // ======================================
+
+            if (
+                cmd != kCmdGetEncoderEstimates ||
+                frame.can_dlc != 8
+            ) {
+                continue;
+            }
+
+
+            // エンコーダ位置および速度
             float pos = 0.0f;
             float vel = 0.0f;
 
 
-            // data[0] ～ data[3]：位置 [turn]
+            // エンコーダ位置を復元する
             std::memcpy(
                 &pos,
                 &frame.data[0],
@@ -302,7 +422,7 @@ void encoder_loop() {
             );
 
 
-            // data[4] ～ data[7]：速度 [turn/s]
+            // エンコーダ速度を復元する
             std::memcpy(
                 &vel,
                 &frame.data[4],
@@ -310,7 +430,7 @@ void encoder_loop() {
             );
 
 
-            // 異常な数値データを除外する
+            // NaNおよび無限大を除外する
             if (
                 !std::isfinite(pos) ||
                 !std::isfinite(vel)
@@ -319,23 +439,24 @@ void encoder_loop() {
             }
 
 
-            // ==========================================
-            // 最新エンコーダ情報を共有領域に保存する
+            // ======================================
+            // 最新エンコーダ情報を共有領域に保存
             //
             // INIT、CALIBRATED、READY、RUNの
             // 全状態でデータを更新する。
-            // ==========================================
+            // ======================================
 
             update_encoder_feedback(
+
                 node_id,
                 pos,
                 vel
             );
 
 
-            // ==========================================
-            // RUN状態の場合のみログに保存する
-            // ==========================================
+            // ======================================
+            // RUN状態の場合のみログを保存する
+            // ======================================
 
             if (
                 g_thread_safe_store.Get<SystemState>(
@@ -346,7 +467,11 @@ void encoder_loop() {
                 samples.push_back({
 
                     now_time_sec(),
-                    node_id,
+
+                    static_cast<uint8_t>(
+                        node_id
+                    ),
+
                     pos,
                     vel
                 });
@@ -364,11 +489,17 @@ void encoder_loop() {
     }
 
 
-    // 受信終了時に全エンコーダデータを無効化する
+    // ==========================================
+    // CAN受信終了処理
+    // ==========================================
+
+    // 全エンコーダデータを無効化する
     invalidate_encoder_feedback();
 
+    // 全Heartbeatデータを無効化する
+    invalidate_odrive_heartbeat();
 
-    // CANソケットの解放
+    // CANソケットを解放する
     close(sock);
 }
 
@@ -379,7 +510,7 @@ void encoder_loop() {
 
 std::string make_log_path() {
 
-    // ログ保存用ディレクトリの作成
+    // ログ保存用ディレクトリを作成する
     mkdir(kLogDir, 0755);
 
 
@@ -412,8 +543,11 @@ std::string make_log_path() {
 
 
     return std::string(kLogDir)
+
         + "/encoder_"
+
         + ts_buf.data()
+
         + ".csv";
 }
 
@@ -424,7 +558,7 @@ std::string make_log_path() {
 
 void write_log() {
 
-    // 保存対象データの確認
+    // 保存対象データを確認する
     if (samples.empty()) {
 
         std::cout
@@ -435,10 +569,12 @@ void write_log() {
     }
 
 
-    // ログファイルを生成する
+    // ログファイル名を生成する
     const std::string path =
         make_log_path();
 
+
+    // CSVファイルを開く
     std::ofstream ofs(path);
 
 
@@ -452,17 +588,33 @@ void write_log() {
     }
 
 
-    // CSVヘッダの書き込み
+    // CSVヘッダを書き込む
     ofs << "time,node_id,pos,vel\n";
 
 
-    // エンコーダデータの書き込み
+    // エンコーダデータを書き込む
     for (const auto& s : samples) {
 
         ofs << s.time << ','
-            << static_cast<int>(s.node_id) << ','
+
+            << static_cast<int>(
+                s.node_id
+            ) << ','
+
             << s.pos << ','
+
             << s.vel << '\n';
+    }
+
+
+    // 保存結果の確認
+    if (!ofs) {
+
+        std::cerr
+            << "[ENC] CSV write failed"
+            << std::endl;
+
+        return;
     }
 
 
@@ -478,15 +630,21 @@ void write_log() {
 
 
 // ==========================================
-// エンコーダ受信スレッドの開始
+// エンコーダ・Heartbeat受信スレッド開始
 // ==========================================
 
 void start_encoder_logger_thread() {
 
     std::cout
+
         << "[ENC] start / "
-        << "エンコーダデータの受信を開始します．"
+
+        << "エンコーダおよびHeartbeatデータの"
+
+        << "受信を開始します．"
+
         << std::endl;
+
 
     encoder_thread = std::thread(
         encoder_loop
@@ -495,7 +653,7 @@ void start_encoder_logger_thread() {
 
 
 // ==========================================
-// エンコーダ受信スレッドの終了
+// エンコーダ・Heartbeat受信スレッド終了
 // ==========================================
 
 void stop_encoder_logger_thread() {
@@ -512,7 +670,12 @@ void stop_encoder_logger_thread() {
 
 
     std::cout
+
         << "[ENC] stopped / "
-        << "エンコーダデータの受信を終了しました．"
+
+        << "エンコーダおよびHeartbeatデータの"
+
+        << "受信を終了しました．"
+
         << std::endl;
 }
