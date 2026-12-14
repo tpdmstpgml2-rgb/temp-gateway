@@ -11,6 +11,7 @@
 #include "can_utils.h"
 #include "global_variable.h"
 #include "constants.h"
+#include "system_state.h"
 
 
 // ==========================================
@@ -24,20 +25,20 @@ constexpr uint32_t AXIS_STATE_CLOSED_LOOP_CONTROL = 8;
 // ==========================================
 // 実機駆動の許可設定
 //
-// 現段階ではセンサデータの確認のみを行う。
 // 安全機能の実装および検証が完了するまで
-// 実機駆動を許可しないこと。
+// 実機駆動を禁止する。
 // ==========================================
 
 constexpr bool ENABLE_PHYSICAL_MOTION = false;
 
 
 // ==========================================
-// センサデータの有効時間
+// センサデータの有効時間 [ms]
 // ==========================================
 
 constexpr long long ENCODER_TIMEOUT_MS = 100;
 constexpr long long POT_TIMEOUT_MS = 500;
+constexpr long long HEARTBEAT_TIMEOUT_MS = 500;
 
 
 // ==========================================
@@ -59,7 +60,7 @@ static std::thread ctrl_thread;
 
 
 // ==========================================
-// 全モータの停止処理
+// 全モータへの停止指令
 //
 // 有効・無効の設定に関係なく、
 // 全モータにIDLE指令を送信する。
@@ -67,22 +68,21 @@ static std::thread ctrl_thread;
 
 static void stop_all_motors() {
 
-    // GUIからの位置指令送信を停止するため、
-    // システム状態を初期状態に戻す。
+    // GUIからの位置指令送信を停止する。
     g_thread_safe_store.Set<SystemState>(
         "system_state",
         SystemState::INIT
     );
 
-    // 全モータに停止指令を送信する。
+    // 全モータにIDLE指令を送信する。
     for (const int id : NODE_ID) {
 
         stop_odrive(id);
     }
 
     std::cout
-        << "[CTRL] IDLE commands sent. / "
-        << "全モータに停止指令を送信しました．"
+        << "[CTRL] IDLE commands requested. / "
+        << "全モータに停止指令を要求しました．"
         << std::endl;
 }
 
@@ -96,6 +96,7 @@ static bool has_enabled_axis() {
     for (const int id : NODE_ID) {
 
         if (test_axis_enabled(id)) {
+
             return true;
         }
     }
@@ -106,15 +107,12 @@ static bool has_enabled_axis() {
 
 // ==========================================
 // ポテンショメータ受信状態の確認
-//
-// 未受信または通信途絶の場合はfalseを返す。
 // ==========================================
 
 static bool check_pot_feedback() {
 
-    const long long now_ms = monotonic_ms();
-
-    const auto pot_values = g_pot_values.Back();
+    const auto pot_values =
+        g_pot_values.Back();
 
     for (int i = 0; i < 12; ++i) {
 
@@ -130,9 +128,10 @@ static bool check_pot_feedback() {
             g_pot_stamp[pico].load();
 
         const long long age =
-            now_ms - stamp;
+            monotonic_ms() - stamp;
 
-        // センサデータの受信時刻を確認する。
+
+        // 最終受信時刻の確認
         if (
             stamp <= 0 ||
             age < 0 ||
@@ -147,11 +146,15 @@ static bool check_pot_feedback() {
             return false;
         }
 
-        // ADC値の有効範囲を確認する。
+
+        // ADC値の確認
         const int adc =
             pot_values[pico][ch];
 
-        if (adc <= 0 || adc >= 4095) {
+        if (
+            adc <= 0 ||
+            adc >= 4095
+        ) {
 
             std::cerr
                 << "[CTRL] Invalid POT value: Node "
@@ -170,9 +173,6 @@ static bool check_pot_feedback() {
 
 // ==========================================
 // エンコーダフィードバックの確認
-//
-// 有効な全モータについて、
-// 位置・速度・受信時刻を確認する。
 // ==========================================
 
 static bool check_encoder_feedback() {
@@ -185,7 +185,8 @@ static bool check_encoder_feedback() {
 
         EncoderFeedback feedback{};
 
-        // 最新のエンコーダデータを取得する。
+
+        // 最新エンコーダデータの取得
         if (
             !get_encoder_feedback(
                 id,
@@ -202,7 +203,8 @@ static bool check_encoder_feedback() {
             return false;
         }
 
-        // 異常な数値データを除外する。
+
+        // 異常な数値データの確認
         if (
             !std::isfinite(feedback.pos) ||
             !std::isfinite(feedback.vel)
@@ -222,16 +224,13 @@ static bool check_encoder_feedback() {
 
 
 // ==========================================
-// 原点キャリブレーション開始位置の取得
+// ODrive Heartbeatおよびエラー状態の確認
 //
-// 従来の0 turnからの位置指令生成を廃止し、
-// 現在のエンコーダ位置を開始位置とする。
+// 有効な全駆動軸について、
+// Heartbeatの受信状態とAxis Errorを確認する。
 // ==========================================
 
-static bool initialize_calibration_position(
-    std::array<double, 16>& initial_position,
-    std::array<double, 16>& last_send_pos
-) {
+static bool check_odrive_health() {
 
     if (!has_enabled_axis()) {
 
@@ -242,18 +241,96 @@ static bool initialize_calibration_position(
         return false;
     }
 
+    for (const int id : NODE_ID) {
+
+        if (!test_axis_enabled(id)) {
+            continue;
+        }
+
+        ODriveHeartbeat heartbeat{};
+
+
+        // Heartbeat受信状態の確認
+        if (
+            !get_odrive_heartbeat(
+                id,
+                heartbeat,
+                HEARTBEAT_TIMEOUT_MS
+            )
+        ) {
+
+            std::cerr
+                << "[CTRL] Heartbeat timeout: Node "
+                << id
+                << std::endl;
+
+            return false;
+        }
+
+
+        // ODriveエラー状態の確認
+        if (heartbeat.axis_error != 0) {
+
+            std::cerr
+                << "[CTRL] ODrive error: Node "
+                << id
+                << " | Axis Error=0x"
+                << std::hex
+                << heartbeat.axis_error
+                << std::dec
+                << std::endl;
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+// ==========================================
+// 原点キャリブレーション開始位置の取得
+//
+// 現在のエンコーダ位置を開始位置とする。
+// この関数では駆動指令を送信しない。
+// ==========================================
+
+static bool initialize_calibration_position(
+
+    std::array<double, 16>& initial_position,
+
+    std::array<double, 16>& last_send_pos
+
+) {
+
+    // 有効な駆動軸の確認
+    if (!has_enabled_axis()) {
+        return false;
+    }
+
+
+    // ODriveの受信状態およびエラー確認
+    if (!check_odrive_health()) {
+        return false;
+    }
+
+
     // ポテンショメータ受信状態の確認
     if (!check_pot_feedback()) {
         return false;
     }
 
-    // 全駆動対象軸のエンコーダ状態を確認する。
+
+    // エンコーダ受信状態の確認
     if (!check_encoder_feedback()) {
         return false;
     }
 
-    // 最新のポテンショメータ値を取得する。
-    const auto pot_values = g_pot_values.Back();
+
+    // 最新ポテンショメータ値の取得
+    const auto pot_values =
+        g_pot_values.Back();
+
 
     for (int i = 0; i < 16; ++i) {
 
@@ -264,6 +341,9 @@ static bool initialize_calibration_position(
         }
 
         EncoderFeedback feedback{};
+
+        ODriveHeartbeat heartbeat{};
+
 
         // 現在のエンコーダ位置を取得する。
         if (
@@ -276,28 +356,66 @@ static bool initialize_calibration_position(
             return false;
         }
 
-        // 原点キャリブレーション開始位置
+
+        // 最新Heartbeatを取得する。
+        if (
+            !get_odrive_heartbeat(
+                id,
+                heartbeat,
+                HEARTBEAT_TIMEOUT_MS
+            )
+        ) {
+            return false;
+        }
+
+
+        // エラー状態を再確認する。
+        if (heartbeat.axis_error != 0) {
+            return false;
+        }
+
+
+        // 現在位置を開始位置として保存する。
         initial_position[i] = feedback.pos;
 
-        // 最初の位置指令を現在位置に設定する。
         last_send_pos[i] = feedback.pos;
 
+
+        // ポテンショメータ現在値と目標値
         const int adc =
             pot_values[i / 3][i % 3];
 
         const int target =
             POT_DEFAULT_ANGLES[i];
 
+
         // 原点合わせ前のセンサ情報を表示する。
         std::cout
+
             << "[CTRL] Node " << id
-            << " | Encoder=" << feedback.pos
+
+            << " | Encoder="
+            << feedback.pos
             << " turn"
-            << " | Velocity=" << feedback.vel
+
+            << " | Velocity="
+            << feedback.vel
             << " turn/s"
-            << " | POT=" << adc
-            << " | Target=" << target
-            << " | Error=" << target - adc
+
+            << " | POT="
+            << adc
+
+            << " | Target="
+            << target
+
+            << " | Error="
+            << target - adc
+
+            << " | Axis State="
+            << static_cast<int>(
+                heartbeat.axis_state
+            )
+
             << std::endl;
     }
 
@@ -308,9 +426,8 @@ static bool initialize_calibration_position(
 // ==========================================
 // 原点キャリブレーションの事前確認
 //
-// 現段階では開始位置の取得と表示のみ行う。
-// モータへの位置指令および絶対位置設定は
-// 実行しない。
+// モータを動かさず、現在位置、POT値、
+// Heartbeatおよびエラー状態を確認する。
 // ==========================================
 
 static bool check_zero_calibration() {
@@ -320,10 +437,13 @@ static bool check_zero_calibration() {
         << "事前確認を開始します．"
         << std::endl;
 
+
     std::array<double, 16> initial_position{};
+
     std::array<double, 16> last_send_pos{};
 
-    // エンコーダの現在位置を初期位置に設定する。
+
+    // 原点合わせ開始位置の取得
     if (
         !initialize_calibration_position(
             initial_position,
@@ -338,18 +458,221 @@ static bool check_zero_calibration() {
         return false;
     }
 
+
     std::cout
-        << "[CTRL] Calibration precheck passed. / "
-        << "原点合わせの事前確認が完了しました．"
+        << "[CTRL] Calibration precheck passed."
         << std::endl;
 
-    // 実際の原点合わせは未実施であるため、
-    // READY状態には遷移させない。
     std::cout
         << "[CTRL] No movement performed."
         << std::endl;
 
+
+    // 実際の原点合わせは未実施であるため、
+    // READY状態には遷移させない。
+
     return true;
+}
+
+
+// ==========================================
+// ODriveのAxis State表示
+//
+// 未確認の状態番号は数値として表示する。
+// ==========================================
+
+static const char* axis_state_name(
+    uint8_t state
+) {
+
+    switch (state) {
+
+        case 0:
+            return "UNDEFINED";
+
+        case 1:
+            return "IDLE";
+
+        case 3:
+            return "FULL_CALIBRATION_SEQUENCE";
+
+        case 4:
+            return "MOTOR_CALIBRATION";
+
+        case 8:
+            return "CLOSED_LOOP_CONTROL";
+
+        default:
+            return "OTHER";
+    }
+}
+
+
+// ==========================================
+// ODriveの状態診断
+//
+// cmd=9によって実行する。
+// 駆動指令は送信しない。
+// ==========================================
+
+static void display_odrive_status() {
+
+    std::cout
+        << "\n========================================"
+        << std::endl;
+
+    std::cout
+        << "[CTRL] ODrive status check"
+        << std::endl;
+
+    std::cout
+        << "========================================"
+        << std::endl;
+
+
+    for (const int id : NODE_ID) {
+
+        // 無効な駆動軸は確認対象外とする。
+        if (!test_axis_enabled(id)) {
+            continue;
+        }
+
+        ODriveHeartbeat heartbeat{};
+
+        EncoderFeedback encoder{};
+
+
+        // Heartbeat受信状態の確認
+        if (
+            !get_odrive_heartbeat(
+                id,
+                heartbeat,
+                HEARTBEAT_TIMEOUT_MS
+            )
+        ) {
+
+            std::cerr
+                << "[CTRL] Node " << id
+                << " | Heartbeat timeout"
+                << std::endl;
+
+            continue;
+        }
+
+
+        // ノード番号
+        std::cout
+            << "[CTRL] Node "
+            << id
+            << std::endl;
+
+
+        // Axis Error
+        std::cout
+            << "  Axis Error       : 0x"
+            << std::hex
+            << heartbeat.axis_error
+            << std::dec
+            << std::endl;
+
+
+        // Axis State
+        std::cout
+            << "  Axis State       : "
+            << static_cast<int>(
+                heartbeat.axis_state
+            )
+            << " ("
+            << axis_state_name(
+                heartbeat.axis_state
+            )
+            << ")"
+            << std::endl;
+
+
+        // Procedure Result
+        std::cout
+            << "  Procedure Result : "
+            << static_cast<int>(
+                heartbeat.procedure_result
+            )
+            << std::endl;
+
+
+        // Trajectory Done
+        std::cout
+            << "  Trajectory Done  : "
+            << static_cast<int>(
+                heartbeat.trajectory_done
+            )
+            << std::endl;
+
+
+        // Heartbeatデータの経過時間
+        std::cout
+            << "  Heartbeat Age    : "
+            << monotonic_ms() - heartbeat.stamp_ms
+            << " ms"
+            << std::endl;
+
+
+        // エンコーダ情報の取得
+        if (
+            get_encoder_feedback(
+                id,
+                encoder,
+                ENCODER_TIMEOUT_MS
+            )
+        ) {
+
+            std::cout
+                << "  Position         : "
+                << encoder.pos
+                << " turn"
+                << std::endl;
+
+            std::cout
+                << "  Velocity         : "
+                << encoder.vel
+                << " turn/s"
+                << std::endl;
+
+            std::cout
+                << "  Encoder Age      : "
+                << monotonic_ms() - encoder.stamp_ms
+                << " ms"
+                << std::endl;
+
+        } else {
+
+            std::cout
+                << "  Encoder          : TIMEOUT"
+                << std::endl;
+        }
+
+
+        // エラーコードの確認結果
+        if (heartbeat.axis_error == 0) {
+
+            std::cout
+                << "  Axis Error Check : NO ERROR REPORTED"
+                << std::endl;
+
+        } else {
+
+            std::cout
+                << "  Axis Error Check : ERROR"
+                << std::endl;
+        }
+
+        std::cout
+            << "----------------------------------------"
+            << std::endl;
+    }
+
+    std::cout
+        << "[CTRL] Status check completed.\n"
+        << std::endl;
 }
 
 
@@ -368,6 +691,7 @@ static void ctrl_loop() {
         << ENABLE_PHYSICAL_MOTION
         << std::endl;
 
+
     while (!g_thread_safe_store.Get<bool>("fin")) {
 
         const int cmd =
@@ -375,8 +699,8 @@ static void ctrl_loop() {
 
 
         // ======================================
-        // cmd = 8
-        // 全モータの停止指令
+        // cmd=8
+        // 全モータへの停止指令
         // ======================================
 
         if (cmd == 8) {
@@ -384,17 +708,15 @@ static void ctrl_loop() {
             stop_all_motors();
 
             g_thread_safe_store.Set<int>(
-                "cmd", 0
+                "cmd",
+                0
             );
         }
 
 
         // ======================================
-        // cmd = 3
+        // cmd=3
         // 原点キャリブレーション事前確認
-        //
-        // モータを動かさず、POTおよび
-        // エンコーダの現在値を確認する。
         // ======================================
 
         else if (cmd == 3) {
@@ -404,26 +726,37 @@ static void ctrl_loop() {
                 stop_all_motors();
             }
 
+            // 診断中に停止要求が入力された場合は
+            // 停止要求を優先する。
+            if (
+                g_thread_safe_store.Get<int>("cmd") == 8
+            ) {
+
+                stop_all_motors();
+            }
+
             g_thread_safe_store.Set<int>(
-                "cmd", 0
+                "cmd",
+                0
             );
         }
 
 
         // ======================================
-        // cmd = 1, 2, 6
+        // cmd=1, 2, 6
         //
-        // ODriveキャリブレーション
-        // 閉ループ制御開始
-        // GUIによる駆動開始
-        //
-        // 安全機能が完成するまで実行しない。
+        // 安全機能が完成するまで、
+        // 実機駆動を禁止する。
         // ======================================
 
         else if (
+
             cmd == 1 ||
+
             cmd == 2 ||
+
             cmd == 6
+
         ) {
 
             std::cerr
@@ -435,13 +768,14 @@ static void ctrl_loop() {
             stop_all_motors();
 
             g_thread_safe_store.Set<int>(
-                "cmd", 0
+                "cmd",
+                0
             );
         }
 
 
         // ======================================
-        // cmd = 7
+        // cmd=7
         // GUIからの位置指令停止
         // ======================================
 
@@ -450,19 +784,46 @@ static void ctrl_loop() {
             stop_all_motors();
 
             g_thread_safe_store.Set<int>(
-                "cmd", 0
+                "cmd",
+                0
+            );
+        }
+
+
+        // ======================================
+        // cmd=9
+        // ODriveの状態およびエラー情報の表示
+        // ======================================
+
+        else if (cmd == 9) {
+
+            display_odrive_status();
+
+            // 診断中の停止要求を確認する。
+            if (
+                g_thread_safe_store.Get<int>("cmd") == 8
+            ) {
+
+                stop_all_motors();
+            }
+
+            g_thread_safe_store.Set<int>(
+                "cmd",
+                0
             );
         }
 
 
         // 制御コマンド確認周期：5ms
         std::this_thread::sleep_for(
+
             std::chrono::milliseconds(5)
+
         );
     }
 
-    // プログラム終了時にも全モータに
-    // 停止指令を送信する。
+
+    // プログラム終了時にも停止指令を要求する。
     stop_all_motors();
 }
 
@@ -478,7 +839,9 @@ void start_ctrl_thread() {
         << "制御スレッドを起動します．"
         << std::endl;
 
-    ctrl_thread = std::thread(ctrl_loop);
+    ctrl_thread = std::thread(
+        ctrl_loop
+    );
 }
 
 
