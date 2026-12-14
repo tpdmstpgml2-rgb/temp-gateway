@@ -1,13 +1,10 @@
 
 #include "ctrl_manager.h"
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#include <fcntl.h>
 
+#include <array>
 #include <chrono>
-#include <cstring>
-#include <cerrno>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <thread>
 
@@ -17,304 +14,339 @@
 
 
 // ==========================================
-// 制御通信およびODriveの状態設定
+// ODriveの状態定義
 // ==========================================
-
-constexpr int CTRL_PORT = 60000;
 
 constexpr uint32_t AXIS_STATE_FULL_CALIBRATION_SEQUENCE = 3;
 constexpr uint32_t AXIS_STATE_CLOSED_LOOP_CONTROL = 8;
 
 
+// ==========================================
+// 実機駆動の許可設定
+//
+// 現段階ではセンサデータの確認のみを行う。
+// 安全機能の実装および検証が完了するまで
+// 実機駆動を許可しないこと。
+// ==========================================
+
+constexpr bool ENABLE_PHYSICAL_MOTION = false;
+
+
+// ==========================================
+// センサデータの有効時間
+// ==========================================
+
+constexpr long long ENCODER_TIMEOUT_MS = 100;
+constexpr long long POT_TIMEOUT_MS = 500;
+
+
+// ==========================================
 // 各モータのCANノードID
+// ==========================================
+
 static const int NODE_ID[16] = {
-    1, 2, 3, 4,
-    5, 6, 7, 8,
-    9, 10, 11, 12,
-    13, 14, 15, 16
+    1, 2, 3,       // 脚1
+    4, 5, 6,       // 脚2
+    7, 8, 9,       // 脚3
+    10, 11, 12,    // 脚4
+    13, 14,        // 胴体1
+    15, 16         // 胴体2
 };
 
+
+// 制御処理用スレッド
 static std::thread ctrl_thread;
 
 
 // ==========================================
-// ポテンショメータを用いた原点キャリブレーション
+// 全モータの停止処理
+//
+// 有効・無効の設定に関係なく、
+// 全モータにIDLE指令を送信する。
 // ==========================================
 
-static bool calibrate_zero_position() {
+static void stop_all_motors() {
 
-    std::cout
-        << "[CTRL] Potentiometer zero calibration command received. / "
-        << "ポテンショメータゼロ点キャリブレーションを行います．"
-        << std::endl;
+    // GUIからの位置指令送信を停止するため、
+    // システム状態を初期状態に戻す。
+    g_thread_safe_store.Set<SystemState>(
+        "system_state",
+        SystemState::INIT
+    );
 
-    // 各関節のキャリブレーション完了状態
-    std::array<bool, 16> calibrated{};
+    // 全モータに停止指令を送信する。
+    for (const int id : NODE_ID) {
 
-    // 各モータへの位置指令値
-    std::array<double, 16> last_send_pos{0.0};
-
-
-    // キャリブレーション時のモータ回転方向
-    // 符号はモータおよびセンサの取り付け方向に依存する
-    const std::array<float, 16> vec_pm{
-        -1.0f, -1.0f,  1.0f,  // 脚1
-        -1.0f, -1.0f, -1.0f,  // 脚2
-        -1.0f, -1.0f,  1.0f,  // 脚3
-         1.0f,  1.0f, -1.0f,  // 脚4
-        -1.0f, -1.0f,         // 胴体1
-        -1.0f, -1.0f          // 胴体2
-    };
-
-
-    // 各関節のポテンショメータ許容誤差
-    const std::array<float, 16> clam_val{
-        50.0f, 50.0f, 200.0f,  // 脚1
-        50.0f, 50.0f, 200.0f,  // 脚2
-        50.0f, 50.0f, 200.0f,  // 脚3
-        50.0f, 50.0f, 200.0f,  // 脚4
-        100.0f, 100.0f,       // 胴体1
-        100.0f, 100.0f        // 胴体2
-    };
-
-
-    // 1脚あたり3関節をキャリブレーションする
-    constexpr int kCalibGroupSize = 3;
-
-    // 胴体関節はキャリブレーション対象外
-    constexpr int kCalibEndIndex = 12;
-
-    int current_group = 0;
-    int last_logged_group = -1;
-
-
-    // 無効化されたモータは最初から完了状態とする
-    for (int i = 0; i < 16; ++i) {
-        calibrated[i] = !test_axis_enabled(i + 1);
+        stop_odrive(id);
     }
 
+    std::cout
+        << "[CTRL] IDLE commands sent. / "
+        << "全モータに停止指令を送信しました．"
+        << std::endl;
+}
 
-    // キャリブレーションの制限時間を30秒とする
-    const auto deadline =
-        std::chrono::steady_clock::now()
-        + std::chrono::seconds(30);
+
+// ==========================================
+// 有効な駆動軸の存在確認
+// ==========================================
+
+static bool has_enabled_axis() {
+
+    for (const int id : NODE_ID) {
+
+        if (test_axis_enabled(id)) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 
-    while (true) {
+// ==========================================
+// ポテンショメータ受信状態の確認
+//
+// 未受信または通信途絶の場合はfalseを返す。
+// ==========================================
 
-        // 終了指令・制御指令変更・タイムアウトの確認
+static bool check_pot_feedback() {
+
+    const long long now_ms = monotonic_ms();
+
+    const auto pot_values = g_pot_values.Back();
+
+    for (int i = 0; i < 12; ++i) {
+
+        // 無効なモータは確認対象外とする。
+        if (!test_axis_enabled(i + 1)) {
+            continue;
+        }
+
+        const int pico = i / 3;
+        const int ch = i % 3;
+
+        const long long stamp =
+            g_pot_stamp[pico].load();
+
+        const long long age =
+            now_ms - stamp;
+
+        // センサデータの受信時刻を確認する。
         if (
-            g_thread_safe_store.Get<bool>("fin") ||
-            g_thread_safe_store.Get<int>("cmd") != 3 ||
-            std::chrono::steady_clock::now() >= deadline
+            stamp <= 0 ||
+            age < 0 ||
+            age > POT_TIMEOUT_MS
+        ) {
+
+            std::cerr
+                << "[CTRL] POT timeout: Node "
+                << i + 1
+                << std::endl;
+
+            return false;
+        }
+
+        // ADC値の有効範囲を確認する。
+        const int adc =
+            pot_values[pico][ch];
+
+        if (adc <= 0 || adc >= 4095) {
+
+            std::cerr
+                << "[CTRL] Invalid POT value: Node "
+                << i + 1
+                << ", ADC="
+                << adc
+                << std::endl;
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+// ==========================================
+// エンコーダフィードバックの確認
+//
+// 有効な全モータについて、
+// 位置・速度・受信時刻を確認する。
+// ==========================================
+
+static bool check_encoder_feedback() {
+
+    for (const int id : NODE_ID) {
+
+        if (!test_axis_enabled(id)) {
+            continue;
+        }
+
+        EncoderFeedback feedback{};
+
+        // 最新のエンコーダデータを取得する。
+        if (
+            !get_encoder_feedback(
+                id,
+                feedback,
+                ENCODER_TIMEOUT_MS
+            )
+        ) {
+
+            std::cerr
+                << "[CTRL] Encoder timeout: Node "
+                << id
+                << std::endl;
+
+            return false;
+        }
+
+        // 異常な数値データを除外する。
+        if (
+            !std::isfinite(feedback.pos) ||
+            !std::isfinite(feedback.vel)
+        ) {
+
+            std::cerr
+                << "[CTRL] Invalid encoder: Node "
+                << id
+                << std::endl;
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+// ==========================================
+// 原点キャリブレーション開始位置の取得
+//
+// 従来の0 turnからの位置指令生成を廃止し、
+// 現在のエンコーダ位置を開始位置とする。
+// ==========================================
+
+static bool initialize_calibration_position(
+    std::array<double, 16>& initial_position,
+    std::array<double, 16>& last_send_pos
+) {
+
+    if (!has_enabled_axis()) {
+
+        std::cerr
+            << "[CTRL] No enabled axis."
+            << std::endl;
+
+        return false;
+    }
+
+    // ポテンショメータ受信状態の確認
+    if (!check_pot_feedback()) {
+        return false;
+    }
+
+    // 全駆動対象軸のエンコーダ状態を確認する。
+    if (!check_encoder_feedback()) {
+        return false;
+    }
+
+    // 最新のポテンショメータ値を取得する。
+    const auto pot_values = g_pot_values.Back();
+
+    for (int i = 0; i < 16; ++i) {
+
+        const int id = i + 1;
+
+        if (!test_axis_enabled(id)) {
+            continue;
+        }
+
+        EncoderFeedback feedback{};
+
+        // 現在のエンコーダ位置を取得する。
+        if (
+            !get_encoder_feedback(
+                id,
+                feedback,
+                ENCODER_TIMEOUT_MS
+            )
         ) {
             return false;
         }
 
+        // 原点キャリブレーション開始位置
+        initial_position[i] = feedback.pos;
 
-        // 全対象関節のキャリブレーション完了判定
-        bool all_done = true;
+        // 最初の位置指令を現在位置に設定する。
+        last_send_pos[i] = feedback.pos;
 
-        for (const auto v : calibrated) {
-            if (!v) {
-                all_done = false;
-                break;
-            }
-        }
+        const int adc =
+            pot_values[i / 3][i % 3];
 
-        if (all_done) {
-            break;
-        }
+        const int target =
+            POT_DEFAULT_ANGLES[i];
 
-
-        // 有効な脚のポテンショメータ受信状態を確認
-        // 500ms以上更新されていない場合は異常終了する
-        for (int i = 0; i < 12; ++i) {
-
-            if (!test_axis_enabled(i + 1)) {
-                continue;
-            }
-
-            const auto stamp = g_pot_stamp[i / 3].load();
-
-            if (!stamp || monotonic_ms() - stamp > 500) {
-
-                std::cerr
-                    << "[CTRL] missing/stale POT: "
-                    << i
-                    << std::endl;
-
-                return false;
-            }
-        }
-
-
-        // 最新のポテンショメータ値を取得
-        const auto pot_values = g_pot_values.Back();
-
-
-        // 現在キャリブレーション中の脚を判定
-        const int group_start =
-            current_group * kCalibGroupSize;
-
-        const int group_end =
-            group_start + kCalibGroupSize;
-
-
-        // キャリブレーション開始情報を表示
-        if (
-            current_group != last_logged_group &&
-            group_start < kCalibEndIndex
-        ) {
-
-            std::cout
-                << "[CTRL] Calib group "
-                << current_group
-                << " (" << group_start
-                << ".." << (group_end - 1)
-                << ") start"
-                << std::endl;
-
-            last_logged_group = current_group;
-        }
-
-
-        // 各関節の原点位置合わせ
-        for (int i = 0; i < 16; ++i) {
-
-            // 完了済みまたは無効な関節は処理しない
-            if (calibrated[i]) {
-                continue;
-            }
-
-            // 現在の対象脚以外は処理しない
-            if (
-                i < kCalibEndIndex &&
-                (i < group_start || i >= group_end)
-            ) {
-                continue;
-            }
-
-
-            // 現在のADC値を取得
-            const int now = pot_values[i / 3][i % 3];
-
-            const float now_rot =
-                static_cast<float>(now)
-                / 4095.0f + 1.5f;
-
-
-            // ADC値が異常な場合はキャリブレーションを中止
-            if (now <= 0 || now >= 4095) {
-                return false;
-            }
-
-
-            // 原点基準値を取得
-            const int target = POT_DEFAULT_ANGLES[i];
-
-            const float target_rot =
-                static_cast<float>(target)
-                / 4095.0f + 1.5f;
-
-
-            // 現在値および目標値を表示
-            std::cout
-                << "[CTRL] Joint " << i
-                << ": pot=" << now
-                << " (" << now_rot << " rot), "
-                << "target=" << target
-                << " (" << target_rot << " rot)"
-                << std::endl;
-
-
-            // 1回あたりのモータ位置指令変化量 [turn]
-            const float rot_diff = 0.1f;
-
-
-            // 原点との差が許容誤差以上の場合は位置指令を更新
-            if (std::abs(target - now) > clam_val[i]) {
-
-                last_send_pos[i] +=
-                    ((now < target) ? rot_diff : -rot_diff)
-                    * vec_pm[i];
-
-                const float send_pos = last_send_pos[i];
-
-                // 配列番号は0始まり、CANノードIDは1始まり
-                send_position(i + 1, send_pos);
-
-            } else {
-
-                // 許容誤差範囲内の場合は完了とする
-                calibrated[i] = true;
-            }
-        }
-
-
-        // 現在の脚のキャリブレーション完了判定
-        bool group_done = true;
-
-        for (
-            int i = group_start;
-            i < group_end && i < kCalibEndIndex;
-            ++i
-        ) {
-
-            if (!calibrated[i]) {
-                group_done = false;
-                break;
-            }
-        }
-
-
-        // 完了した場合は次の脚へ移行
-        if (group_done && group_start < kCalibEndIndex) {
-
-            std::cout
-                << "[CTRL] Calib group "
-                << current_group
-                << " (" << group_start
-                << ".." << (group_end - 1)
-                << ") done"
-                << std::endl;
-
-            ++current_group;
-        }
-
-
-        std::cout << std::endl << std::endl;
-
-
-        // キャリブレーション制御周期：100ms
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(100)
-        );
+        // 原点合わせ前のセンサ情報を表示する。
+        std::cout
+            << "[CTRL] Node " << id
+            << " | Encoder=" << feedback.pos
+            << " turn"
+            << " | Velocity=" << feedback.vel
+            << " turn/s"
+            << " | POT=" << adc
+            << " | Target=" << target
+            << " | Error=" << target - adc
+            << std::endl;
     }
 
-
-    // 有効なモータのみ現在位置を原点として設定
-    for (int i = 0; i < 16; ++i) {
-
-        if (test_axis_enabled(i + 1)) {
-
-            send_set_absolute_position(
-                i + 1,
-                0.0f
-            );
-        }
-    }
+    return true;
+}
 
 
-    // 原点設定後の待機
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(1000)
-    );
+// ==========================================
+// 原点キャリブレーションの事前確認
+//
+// 現段階では開始位置の取得と表示のみ行う。
+// モータへの位置指令および絶対位置設定は
+// 実行しない。
+// ==========================================
 
+static bool check_zero_calibration() {
 
     std::cout
-        << "[CTRL] Potentiometer zero calibration done. / "
-        << "ポテンショメータゼロ点キャリブレーションを完了しました．"
+        << "[CTRL] 原点キャリブレーションの"
+        << "事前確認を開始します．"
+        << std::endl;
+
+    std::array<double, 16> initial_position{};
+    std::array<double, 16> last_send_pos{};
+
+    // エンコーダの現在位置を初期位置に設定する。
+    if (
+        !initialize_calibration_position(
+            initial_position,
+            last_send_pos
+        )
+    ) {
+
+        std::cerr
+            << "[CTRL] Calibration precheck failed."
+            << std::endl;
+
+        return false;
+    }
+
+    std::cout
+        << "[CTRL] Calibration precheck passed. / "
+        << "原点合わせの事前確認が完了しました．"
+        << std::endl;
+
+    // 実際の原点合わせは未実施であるため、
+    // READY状態には遷移させない。
+    std::cout
+        << "[CTRL] No movement performed."
         << std::endl;
 
     return true;
@@ -327,259 +359,99 @@ static bool calibrate_zero_position() {
 
 static void ctrl_loop() {
 
-    // UDPソケットを生成
-    const int sock = socket(AF_INET, SOCK_DGRAM, 0);
-
-    if (sock < 0) {
-        std::cerr << "[CTRL] socket() failed" << std::endl;
-        return;
-    }
-
-
-    // 制御通信アドレスを設定
-    sockaddr_in addr{};
-
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(CTRL_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-
-    if (bind(sock, (sockaddr*)&addr, sizeof(addr)) < 0) {
-
-        std::cerr << "[CTRL] bind() failed" << std::endl;
-
-        close(sock);
-        return;
-    }
-
-
-    // ソケットをノンブロッキングモードに設定
-    const int flags = fcntl(sock, F_GETFL, 0);
-
-    if (
-        flags < 0 ||
-        fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0
-    ) {
-
-        std::cerr
-            << "[CTRL] fcntl(O_NONBLOCK) failed"
-            << std::endl;
-
-        close(sock);
-        return;
-    }
-
-
     std::cout
-        << "[CTRL] listening CTRL on "
-        << CTRL_PORT
+        << "[CTRL] 制御コマンド処理を開始します．"
         << std::endl;
 
+    std::cout
+        << "[CTRL] Physical motion enabled: "
+        << ENABLE_PHYSICAL_MOTION
+        << std::endl;
 
-    // 終了指令が入力されるまで制御処理を繰り返す
     while (!g_thread_safe_store.Get<bool>("fin")) {
 
-
-        // 共有データから制御コマンドを取得
-        const int8_t cmd = static_cast<int8_t>(
-            g_thread_safe_store.Get<int>("cmd")
-        );
+        const int cmd =
+            g_thread_safe_store.Get<int>("cmd");
 
 
-        // 現在のシステム状態を取得
-        const SystemState state =
-            g_thread_safe_store.Get<SystemState>(
-                "system_state"
-            );
-
-
-        // ==========================================
-        // cmd = 1
-        // ODriveキャリブレーション開始
-        // ==========================================
-
-        if (cmd == 1 && state == SystemState::INIT) {
-
-            std::cout
-                << "[CTRL] Start calibration command received. / "
-                << "キャリブレーション開始コマンドを受信しました．"
-                << std::endl;
-
-
-            // 有効なモータにのみ指令を送信
-            for (const auto& id : NODE_ID) {
-
-                if (test_axis_enabled(id)) {
-
-                    send_axis_state(
-                        id,
-                        AXIS_STATE_FULL_CALIBRATION_SEQUENCE
-                    );
-                }
-            }
-
-
-            // 最大15秒間待機し、停止指令も確認する
-            for (int k = 0; k < 150; ++k) {
-
-                if (
-                    g_thread_safe_store.Get<int>("cmd") != 1 ||
-                    g_thread_safe_store.Get<bool>("fin")
-                ) {
-                    break;
-                }
-
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(100)
-                );
-            }
-
-
-            // コマンド変更または終了指令時は全モータを停止
-            if (
-                g_thread_safe_store.Get<int>("cmd") != 1 ||
-                g_thread_safe_store.Get<bool>("fin")
-            ) {
-
-                for (auto id : NODE_ID) {
-                    stop_odrive(id);
-                }
-
-                continue;
-            }
-
-
-            // キャリブレーション指令送信後の状態更新
-            // ODriveからの完了応答はここでは確認していない
-            g_thread_safe_store.Set<SystemState>(
-                "system_state",
-                SystemState::CALIBRATED
-            );
-
-
-            std::cout
-                << "[CTRL] Calibration sequence sent. / "
-                << "キャリブレーションシーケンスを送信しました．"
-                << std::endl;
-        }
-
-
-        // ==========================================
-        // cmd = 2
-        // 閉ループ制御開始
-        // ==========================================
-
-        else if (
-            cmd == 2 &&
-            state == SystemState::CALIBRATED
-        ) {
-
-            // 有効なモータのみ閉ループ制御を開始
-            for (const auto& id : NODE_ID) {
-
-                if (test_axis_enabled(id)) {
-
-                    send_axis_state(
-                        id,
-                        AXIS_STATE_CLOSED_LOOP_CONTROL
-                    );
-                }
-            }
-
-            g_thread_safe_store.Set<int>("cmd", 0);
-        }
-
-
-        // ==========================================
-        // cmd = 3
-        // ポテンショメータ原点キャリブレーション
-        // ==========================================
-
-        else if (
-            cmd == 3 &&
-            state == SystemState::CALIBRATED
-        ) {
-
-            // キャリブレーションに失敗した場合は全軸停止
-            if (!calibrate_zero_position()) {
-
-                for (auto id : NODE_ID) {
-                    stop_odrive(id);
-                }
-
-                g_thread_safe_store.Set<SystemState>(
-                    "system_state",
-                    SystemState::INIT
-                );
-
-                g_thread_safe_store.Set<int>("cmd", 0);
-
-                continue;
-            }
-
-
-            // キャリブレーション完了後、駆動準備状態に移行
-            g_thread_safe_store.Set<SystemState>(
-                "system_state",
-                SystemState::READY
-            );
-        }
-
-
-        // ==========================================
-        // cmd = 6
-        // GUIからの位置指令による駆動開始
-        // ==========================================
-
-        else if (
-            cmd == 6 &&
-            state == SystemState::READY
-        ) {
-
-            g_thread_safe_store.Set<SystemState>(
-                "system_state",
-                SystemState::RUN
-            );
-        }
-
-
-        // ==========================================
-        // cmd = 7
-        // 位置指令の送信停止
-        // モータのトルクは解除されない
-        // ==========================================
-
-        else if (
-            cmd == 7 &&
-            state == SystemState::RUN
-        ) {
-
-            g_thread_safe_store.Set<SystemState>(
-                "system_state",
-                SystemState::READY
-            );
-        }
-
-
-        // ==========================================
+        // ======================================
         // cmd = 8
-        // 全モータに停止指令を送信
-        // ==========================================
+        // 全モータの停止指令
+        // ======================================
 
-        else if (cmd == 8) {
+        if (cmd == 8) {
 
-            g_thread_safe_store.Set<SystemState>(
-                "system_state",
-                SystemState::INIT
+            stop_all_motors();
+
+            g_thread_safe_store.Set<int>(
+                "cmd", 0
             );
+        }
 
 
-            // 安全のため有効・無効に関係なく全軸に停止指令
-            for (const auto& id : NODE_ID) {
-                stop_odrive(id);
+        // ======================================
+        // cmd = 3
+        // 原点キャリブレーション事前確認
+        //
+        // モータを動かさず、POTおよび
+        // エンコーダの現在値を確認する。
+        // ======================================
+
+        else if (cmd == 3) {
+
+            if (!check_zero_calibration()) {
+
+                stop_all_motors();
             }
 
-            g_thread_safe_store.Set<int>("cmd", 0);
+            g_thread_safe_store.Set<int>(
+                "cmd", 0
+            );
+        }
+
+
+        // ======================================
+        // cmd = 1, 2, 6
+        //
+        // ODriveキャリブレーション
+        // 閉ループ制御開始
+        // GUIによる駆動開始
+        //
+        // 安全機能が完成するまで実行しない。
+        // ======================================
+
+        else if (
+            cmd == 1 ||
+            cmd == 2 ||
+            cmd == 6
+        ) {
+
+            std::cerr
+                << "[CTRL] Motion command blocked: "
+                << cmd
+                << " / 実機駆動は禁止されています．"
+                << std::endl;
+
+            stop_all_motors();
+
+            g_thread_safe_store.Set<int>(
+                "cmd", 0
+            );
+        }
+
+
+        // ======================================
+        // cmd = 7
+        // GUIからの位置指令停止
+        // ======================================
+
+        else if (cmd == 7) {
+
+            stop_all_motors();
+
+            g_thread_safe_store.Set<int>(
+                "cmd", 0
+            );
         }
 
 
@@ -589,13 +461,9 @@ static void ctrl_loop() {
         );
     }
 
-
-    // プログラム終了時は全モータに停止指令を送信
-    for (auto id : NODE_ID) {
-        stop_odrive(id);
-    }
-
-    close(sock);
+    // プログラム終了時にも全モータに
+    // 停止指令を送信する。
+    stop_all_motors();
 }
 
 
@@ -607,7 +475,7 @@ void start_ctrl_thread() {
 
     std::cout
         << "[CTRL] Start. / "
-        << "コントロールコマンド受信開始．"
+        << "制御スレッドを起動します．"
         << std::endl;
 
     ctrl_thread = std::thread(ctrl_loop);
@@ -621,10 +489,12 @@ void start_ctrl_thread() {
 void stop_ctrl_thread() {
 
     if (ctrl_thread.joinable()) {
+
         ctrl_thread.join();
     }
 
     std::cout
-        << "[CTRL] Stopped. / 終了しました．"
+        << "[CTRL] Stopped. / "
+        << "制御スレッドを終了しました．"
         << std::endl;
 }
