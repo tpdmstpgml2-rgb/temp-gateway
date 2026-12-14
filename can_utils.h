@@ -2,7 +2,9 @@
 
 #include <cstdint>
 
-void can_init(const char* ifname);
+// CAN通信を初期化する。
+// 成功時はtrue、失敗時はfalseを返す。
+bool can_init(const char* ifname);
 
 // CAN 通信を終了する．
 // これを呼んだのち，直ちにプログラムを終了すること．
