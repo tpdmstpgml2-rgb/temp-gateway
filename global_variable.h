@@ -221,3 +221,140 @@ inline void invalidate_encoder_feedback() {
         sample.valid = false;
     }
 }
+
+// ==========================================
+// ODrive Heartbeatデータ
+//
+// axis_error       : 軸のエラーコード
+// axis_state       : 現在の軸状態
+// procedure_result : 処理結果
+// trajectory_done  : 軌道完了フラグ
+// stamp_ms         : 最終受信時刻 [ms]
+// valid            : データの有効状態
+// ==========================================
+
+struct ODriveHeartbeat {
+
+    uint32_t axis_error = 0;
+
+    uint8_t axis_state = 0;
+    uint8_t procedure_result = 0;
+    uint8_t trajectory_done = 0;
+
+    long long stamp_ms = 0;
+
+    bool valid = false;
+};
+
+
+// ==========================================
+// Heartbeatデータの共有領域
+// ==========================================
+
+inline std::mutex g_heartbeat_mutex;
+
+inline std::array<
+    ODriveHeartbeat,
+    NUM_ODRIVE_AXES
+> g_odrive_heartbeat{};
+
+
+// ==========================================
+// Heartbeatデータの更新
+// ==========================================
+
+inline void update_odrive_heartbeat(
+    int node_id,
+    uint32_t axis_error,
+    uint8_t axis_state,
+    uint8_t procedure_result,
+    uint8_t trajectory_done
+) {
+
+    // CANノードIDの範囲確認
+    if (
+        node_id < 1 ||
+        node_id > NUM_ODRIVE_AXES
+    ) {
+        return;
+    }
+
+    // 共有データへの排他アクセス
+    std::lock_guard<std::mutex> lock(
+        g_heartbeat_mutex
+    );
+
+    // 最新のHeartbeat情報を保存する
+    g_odrive_heartbeat[node_id - 1] = {
+
+        axis_error,
+        axis_state,
+        procedure_result,
+        trajectory_done,
+        monotonic_ms(),
+        true
+    };
+}
+
+
+// ==========================================
+// 最新Heartbeatデータの取得
+//
+// 未受信または指定時間以上更新されていない
+// 場合はfalseを返す。
+// ==========================================
+
+inline bool get_odrive_heartbeat(
+    int node_id,
+    ODriveHeartbeat& out,
+    long long max_age_ms = 500
+) {
+
+    if (
+        node_id < 1 ||
+        node_id > NUM_ODRIVE_AXES ||
+        max_age_ms <= 0
+    ) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(
+        g_heartbeat_mutex
+    );
+
+    const auto& data =
+        g_odrive_heartbeat[node_id - 1];
+
+    const long long age =
+        monotonic_ms() - data.stamp_ms;
+
+    // データの有効性および受信時刻を確認する
+    if (
+        !data.valid ||
+        age < 0 ||
+        age > max_age_ms
+    ) {
+        return false;
+    }
+
+    out = data;
+
+    return true;
+}
+
+
+// ==========================================
+// 全Heartbeatデータの無効化
+// ==========================================
+
+inline void invalidate_odrive_heartbeat() {
+
+    std::lock_guard<std::mutex> lock(
+        g_heartbeat_mutex
+    );
+
+    for (auto& data : g_odrive_heartbeat) {
+
+        data.valid = false;
+    }
+}
